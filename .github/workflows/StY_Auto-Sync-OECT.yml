@@ -1,6 +1,8 @@
 name: StY_Auto-Sync-OECT
 
-# Daily check of the upstream workflow repo; build OECT when it changes.
+# Sync upstream workflow repo daily, then build OECT and publish.
+# - same iStoreOS version  -> append assets to the existing release
+# - iStoreOS version bumped -> create a new release
 on:
   workflow_dispatch:
     inputs:
@@ -19,13 +21,12 @@ on:
     - cron: '23 6 * * *'
 
 env:
-  VERSION: 24.10.8
-  # OECT fixed parameters (same as the 2026-11-18 manual build)
+  # VERSION is NOT hardcoded: it is read from the upstream StX workflow's
+  # env.VERSION after the merge, so a version bump upstream creates a new release.
   BOARD: wxy-oect
   KERNEL: 6.18.y
   KERNEL_USAGE: flippy
   AUTO_KERNEL: true
-  RELEASE_TAG: iStoreOS-24.10.8-SNAPSHOT-dhcp
 
 jobs:
   sync:
@@ -42,7 +43,6 @@ jobs:
         with:
           ref: main
           fetch-depth: 0
-          # need write access to push the upstream merge back
           token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Check upstream for new commits
@@ -103,6 +103,51 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
 
+      - name: Resolve iStoreOS version
+        id: ver
+        run: |
+          STX=".github/workflows/StX_Build-iStoreOS-using-src.yml"
+
+          V=""
+          if [ -f "$STX" ]; then
+            V=$(grep -E '^[[:space:]]+VERSION:' "$STX" | head -1 | sed 's/.*VERSION:[[:space:]]*//' | tr -d '[:space:]"')
+          fi
+
+          if [ -z "$V" ]; then
+            echo "WARNING: could not parse VERSION from $STX, trying St2"
+            V=$(grep -E '^[[:space:]]+VERSION:' .github/workflows/St2_Build-iStoreOS-using-ib.yml 2>/dev/null \
+                | head -1 | sed 's/.*VERSION:[[:space:]]*//' | tr -d '[:space:]"')
+          fi
+
+          if [ -z "$V" ]; then
+            echo "ERROR: cannot determine iStoreOS version"
+            exit 1
+          fi
+
+          TAG="iStoreOS-${V}-SNAPSHOT-dhcp"
+          echo "detected version: $V"
+          echo "release tag:      $TAG"
+
+          EXISTING=""
+          if command -v gh >/dev/null 2>&1; then
+            EXISTING=$(gh api "repos/${{ github.repository }}/releases/tags/$TAG" --jq '.tag_name' 2>/dev/null || echo "")
+          fi
+
+          {
+            echo "version=$V"
+            echo "tag=$TAG"
+          } >> "$GITHUB_OUTPUT"
+
+          if [ -n "$EXISTING" ]; then
+            echo "is_new_version=false" >> "$GITHUB_OUTPUT"
+            echo "Release $TAG already exists -> append assets to it"
+          else
+            echo "is_new_version=true" >> "$GITHUB_OUTPUT"
+            echo "Release $TAG does not exist -> create a new one"
+          fi
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Download prebuilt rootfs
         run: |
           echo "downloading rootfs"
@@ -135,10 +180,11 @@ jobs:
 
       - name: Rename img.gz
         run: |
+          VER="${{ steps.ver.outputs.version }}"
           for FILE in ${{ env.PACKAGED_OUTPUTPATH }}/*.img.gz; do
             [ -f "$FILE" ] || continue
             FILENAME=$(basename "$FILE")
-            NEW_FILENAME=$(echo "$FILENAME" | sed "s/openwrt/istoreos_${VERSION}/g")
+            NEW_FILENAME=$(echo "$FILENAME" | sed "s/openwrt/istoreos_${VER}/g")
             if [ "$FILENAME" != "$NEW_FILENAME" ]; then
               mv "$FILE" "${{ env.PACKAGED_OUTPUTPATH }}/$NEW_FILENAME"
               echo "renamed: $FILENAME -> $NEW_FILENAME"
@@ -150,91 +196,128 @@ jobs:
       - name: Build changelog
         id: changelog
         run: |
-          # 从上次编译记录到当前 HEAD 的上游提交，生成中文更新说明
           PREV=""
           if [ -f .last-build-sha ]; then
             PREV=$(tr -d '[:space:]' < .last-build-sha)
           fi
 
-          echo "## 本次更新" > /tmp/changelog.md
-          echo "" >> /tmp/changelog.md
+          : > /tmp/changelog.md
 
           if [ -n "$PREV" ] && git cat-file -e "$PREV^{commit}" 2>/dev/null; then
-            echo "对比范围：\`${PREV:0:8}\` → \`$(git rev-parse --short HEAD)\`" >> /tmp/changelog.md
-            echo "" >> /tmp/changelog.md
-
-            # 上游相关提交
             CNT=$(git rev-list --count "$PREV..HEAD" 2>/dev/null || echo 0)
-            echo "**共 $CNT 个提交**" >> /tmp/changelog.md
-            echo "" >> /tmp/changelog.md
-
-            git log --pretty=format:'- %s' "$PREV..HEAD" | head -30 >> /tmp/changelog.md
-            echo "" >> /tmp/changelog.md
-            echo "" >> /tmp/changelog.md
-
-            # 变更的文件统计
-            echo "**变更文件：**" >> /tmp/changelog.md
-            echo '```' >> /tmp/changelog.md
-            git diff --stat "$PREV..HEAD" | tail -20 >> /tmp/changelog.md
-            echo '```' >> /tmp/changelog.md
+            {
+              echo "### 本次更新"
+              echo ""
+              echo "对比范围：\`${PREV:0:8}\` → \`$(git rev-parse --short HEAD)\`，共 **$CNT** 个提交"
+              echo ""
+              echo "**提交列表：**"
+              echo ""
+              git log --pretty=format:'- %s' "$PREV..HEAD" | head -30
+              echo ""
+              echo ""
+              echo "**变更文件统计：**"
+              echo ""
+              echo '```'
+              git diff --stat "$PREV..HEAD" | tail -20
+              echo '```'
+              echo ""
+            } >> /tmp/changelog.md
           else
-            echo "首次自动编译（无历史对比基准）" >> /tmp/changelog.md
-            echo "" >> /tmp/changelog.md
-            echo "**最近提交：**" >> /tmp/changelog.md
-            git log --pretty=format:'- %s' -10 >> /tmp/changelog.md
-            echo "" >> /tmp/changelog.md
+            {
+              echo "### 本次更新"
+              echo ""
+              echo "首次自动编译（无历史对比基准），以下为最近提交："
+              echo ""
+              git log --pretty=format:'- %s' -10
+              echo ""
+            } >> /tmp/changelog.md
           fi
 
-          echo "" >> /tmp/changelog.md
-          echo "**固件内核：** k6.1.174 / k6.12.81  " >> /tmp/changelog.md
-          echo "**编译时间：** $(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M')（北京时间）" >> /tmp/changelog.md
-          echo "" >> /tmp/changelog.md
+          {
+            echo ""
+            echo "**目标设备：** ${BOARD}（RK3566）"
+            echo ""
+            echo "**固件内核：** k6.1.174 / k6.12.81"
+            echo ""
+            echo "**编译时间：** $(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M')（北京时间）"
+          } >> /tmp/changelog.md
 
-          echo "已生成 changelog:"
+          echo "--- changelog ---"
           cat /tmp/changelog.md
 
-          # 把文件内容放进输出（GitHub Actions 支持多行输出）
           {
             echo 'body<<CHANGELOG_EOF'
             cat /tmp/changelog.md
             echo 'CHANGELOG_EOF'
           } >> "$GITHUB_OUTPUT"
-
-      - name: Upload to Release
-        uses: softprops/action-gh-release@v3
-        with:
-          tag_name: ${{ env.RELEASE_TAG }}
-          name: ${{ env.RELEASE_TAG }}
-          body: |
-            🔄 版本： iStoreOS-${{ env.VERSION }}-SNAPSHOT（源码编译后构建，插件集成适度精简）
-
-            📂 来源： https://github.com/istoreos/istoreos
-
-            🧠 内核： Please Login to iStoreOS → System → Amlogic Service → Replace the Kernel
-
-            🧩 集成： 包含了基础系统组件、驱动、网络工具、容器支持、LuCI界面及插件等
-
-            👤 用户名： root
-
-            🔒 密码： 无
-
-            🌐 IP： 单网口-动态获取（从上级路由找寻）；多网口-IP：192.168.100.1
-
-            🎯 设备： ${{ env.BOARD }}（RK3566）
-
-            ---
-
-            ${{ steps.changelog.outputs.body }}
-
-            ---
-
-            🤖 本 Release 由 GitHub Actions 自动同步上游后编译，产物会自动追加到这里。
-          files: |
-            ${{ env.PACKAGED_OUTPUTPATH }}/*.img.gz
-          fail_on_unmatched_files: false
-          make_latest: false
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BOARD: ${{ env.BOARD }}
+
+      - name: Release notes header
+        id: header
+        run: |
+          VER="${{ steps.ver.outputs.version }}"
+          NEW="${{ steps.ver.outputs.is_new_version }}"
+
+          {
+            echo 'body<<HEADER_EOF'
+            echo "🔄 版本： iStoreOS-${VER}-SNAPSHOT（源码编译后构建，插件集成适度精简）"
+            echo ""
+            echo "📂 来源： https://github.com/istoreos/istoreos"
+            echo ""
+            echo "🧠 内核： Please Login to iStoreOS → System → Amlogic Service → Replace the Kernel"
+            echo ""
+            echo "🧩 集成： 包含了基础系统组件、驱动、网络工具、容器支持、LuCI界面及插件等"
+            echo ""
+            echo "👤 用户名： root"
+            echo ""
+            echo "🔒 密码： 无"
+            echo ""
+            echo "🌐 IP： 单网口-动态获取（从上级路由找寻）；多网口-IP：192.168.100.1"
+            echo ""
+            if [ "$NEW" = "true" ]; then
+              echo "🆕 **本版本首次发布**（iStoreOS 版本号从上一个版本升级而来）"
+              echo ""
+            fi
+            echo "---"
+            echo ""
+            echo 'HEADER_EOF'
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Create or update release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.ver.outputs.tag }}
+          IS_NEW: ${{ steps.ver.outputs.is_new_version }}
+          HEADER: ${{ steps.header.outputs.body }}
+          CHANGELOG: ${{ steps.changelog.outputs.body }}
+          OUTPATH: ${{ env.PACKAGED_OUTPUTPATH }}
+        run: |
+          set -e
+          NOTES="/tmp/release-notes.md"
+
+          if [ "$IS_NEW" = "true" ]; then
+            # 新版本：全新 Release，说明里只有本次内容
+            printf '%s\n%s\n\n---\n\n🤖 本 Release 由 GitHub Actions 自动同步上游后编译。\n' \
+              "$HEADER" "$CHANGELOG" > "$NOTES"
+            echo "creating NEW release $TAG"
+            gh release create "$TAG" \
+              --title "$TAG" \
+              --notes-file "$NOTES" \
+              $OUTPATH/*.img.gz
+          else
+            # 同版本：追加资产，说明累积
+            printf '%s\n%s\n\n---\n\n🤖 本 Release 由 GitHub Actions 自动同步上游后编译。\n' \
+              "$HEADER" "$CHANGELOG" > "$NOTES"
+            echo "uploading assets to EXISTING release $TAG"
+            gh release upload "$TAG" $OUTPATH/*.img.gz --clobber
+            echo "updating release notes"
+            gh release edit "$TAG" --notes-file "$NOTES"
+          fi
+
+          echo ""
+          echo "release URL:"
+          gh release view "$TAG" --json url --jq '.url'
 
       - name: Record build sha
         run: |
@@ -254,9 +337,12 @@ jobs:
           echo "=========================================="
           echo " OECT build finished"
           echo "=========================================="
-          echo "Release: ${{ env.RELEASE_TAG }}"
+          echo "iStoreOS version: ${{ steps.ver.outputs.version }}"
+          echo "Release tag:      ${{ steps.ver.outputs.tag }}"
+          echo "New version:      ${{ steps.ver.outputs.is_new_version }}"
+          echo ""
           echo "Artifacts:"
           ls -lh ${{ env.PACKAGED_OUTPUTPATH }}/*.img.gz 2>/dev/null || echo "none"
           echo ""
           echo "Download:"
-          echo "  https://github.com/${{ github.repository }}/releases/tag/${{ env.RELEASE_TAG }}"
+          echo "  https://github.com/${{ github.repository }}/releases/tag/${{ steps.ver.outputs.tag }}"

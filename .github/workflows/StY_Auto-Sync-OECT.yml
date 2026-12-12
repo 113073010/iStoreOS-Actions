@@ -42,7 +42,8 @@ jobs:
         with:
           ref: main
           fetch-depth: 0
-          token: ${{ secrets.GH_TOKEN }}
+          # need write access to push the upstream merge back
+          token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Check upstream for new commits
         id: check
@@ -176,7 +177,7 @@ jobs:
           fail_on_unmatched_files: false
           make_latest: false
         env:
-          GITHUB_TOKEN: ${{ secrets.GH_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Summary
         run: |

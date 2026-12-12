@@ -147,37 +147,107 @@ jobs:
           echo "--- artifacts ---"
           ls -lh ${{ env.PACKAGED_OUTPUTPATH }}/*.img.gz
 
+      - name: Build changelog
+        id: changelog
+        run: |
+          # 从上次编译记录到当前 HEAD 的上游提交，生成中文更新说明
+          PREV=""
+          if [ -f .last-build-sha ]; then
+            PREV=$(tr -d '[:space:]' < .last-build-sha)
+          fi
+
+          echo "## 本次更新" > /tmp/changelog.md
+          echo "" >> /tmp/changelog.md
+
+          if [ -n "$PREV" ] && git cat-file -e "$PREV^{commit}" 2>/dev/null; then
+            echo "对比范围：\`${PREV:0:8}\` → \`$(git rev-parse --short HEAD)\`" >> /tmp/changelog.md
+            echo "" >> /tmp/changelog.md
+
+            # 上游相关提交
+            CNT=$(git rev-list --count "$PREV..HEAD" 2>/dev/null || echo 0)
+            echo "**共 $CNT 个提交**" >> /tmp/changelog.md
+            echo "" >> /tmp/changelog.md
+
+            git log --pretty=format:'- %s' "$PREV..HEAD" | head -30 >> /tmp/changelog.md
+            echo "" >> /tmp/changelog.md
+            echo "" >> /tmp/changelog.md
+
+            # 变更的文件统计
+            echo "**变更文件：**" >> /tmp/changelog.md
+            echo '```' >> /tmp/changelog.md
+            git diff --stat "$PREV..HEAD" | tail -20 >> /tmp/changelog.md
+            echo '```' >> /tmp/changelog.md
+          else
+            echo "首次自动编译（无历史对比基准）" >> /tmp/changelog.md
+            echo "" >> /tmp/changelog.md
+            echo "**最近提交：**" >> /tmp/changelog.md
+            git log --pretty=format:'- %s' -10 >> /tmp/changelog.md
+            echo "" >> /tmp/changelog.md
+          fi
+
+          echo "" >> /tmp/changelog.md
+          echo "**固件内核：** k6.1.174 / k6.12.81  " >> /tmp/changelog.md
+          echo "**编译时间：** $(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M')（北京时间）" >> /tmp/changelog.md
+          echo "" >> /tmp/changelog.md
+
+          echo "已生成 changelog:"
+          cat /tmp/changelog.md
+
+          # 把文件内容放进输出（GitHub Actions 支持多行输出）
+          {
+            echo 'body<<CHANGELOG_EOF'
+            cat /tmp/changelog.md
+            echo 'CHANGELOG_EOF'
+          } >> "$GITHUB_OUTPUT"
+
       - name: Upload to Release
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ env.RELEASE_TAG }}
           name: ${{ env.RELEASE_TAG }}
           body: |
-            Version: iStoreOS-${{ env.VERSION }}-SNAPSHOT (built from source, moderately trimmed plugin set)
+            🔄 版本： iStoreOS-${{ env.VERSION }}-SNAPSHOT（源码编译后构建，插件集成适度精简）
 
-            Source: https://github.com/istoreos/istoreos
+            📂 来源： https://github.com/istoreos/istoreos
 
-            Kernel: Please Login to iStoreOS -> System -> Amlogic Service -> Replace the Kernel
+            🧠 内核： Please Login to iStoreOS → System → Amlogic Service → Replace the Kernel
 
-            Included: base system components, drivers, network tools, container support, LuCI and plugins
+            🧩 集成： 包含了基础系统组件、驱动、网络工具、容器支持、LuCI界面及插件等
 
-            Username: root
+            👤 用户名： root
 
-            Password: none
+            🔒 密码： 无
 
-            IP: single NIC - DHCP from upstream router; multi NIC - 192.168.100.1
+            🌐 IP： 单网口-动态获取（从上级路由找寻）；多网口-IP：192.168.100.1
+
+            🎯 设备： ${{ env.BOARD }}（RK3566）
 
             ---
 
-            Board: ${{ env.BOARD }}  Kernel request: ${{ env.KERNEL }} (${{ env.KERNEL_USAGE }})
+            ${{ steps.changelog.outputs.body }}
 
-            Triggered by the daily auto-sync task.
+            ---
+
+            🤖 本 Release 由 GitHub Actions 自动同步上游后编译，产物会自动追加到这里。
           files: |
             ${{ env.PACKAGED_OUTPUTPATH }}/*.img.gz
           fail_on_unmatched_files: false
           make_latest: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Record build sha
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git rev-parse HEAD > .last-build-sha
+          git add -f .last-build-sha
+          if git diff --cached --quiet; then
+            echo "no change"
+          else
+            git commit -m "chore: record built commit $(git rev-parse --short HEAD)"
+            git push origin HEAD:main || echo "PUSH_FAILED"
+          fi
 
       - name: Summary
         run: |

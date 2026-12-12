@@ -1,0 +1,191 @@
+name: StY_Auto-Sync-OECT
+
+# Daily check of the upstream workflow repo; build OECT when it changes.
+on:
+  workflow_dispatch:
+    inputs:
+      force_build:
+        description: "Force build (ignore whether upstream changed)"
+        required: false
+        default: false
+        type: boolean
+      skip_sync:
+        description: "Skip upstream merge, build current commit"
+        required: false
+        default: false
+        type: boolean
+  # 06:23 UTC = 14:23 Beijing
+  schedule:
+    - cron: '23 6 * * *'
+
+env:
+  VERSION: 24.10.8
+  # OECT fixed parameters (same as the 2026-11-18 manual build)
+  BOARD: wxy-oect
+  KERNEL: 6.18.y
+  KERNEL_USAGE: flippy
+  AUTO_KERNEL: true
+  RELEASE_TAG: iStoreOS-24.10.8-SNAPSHOT-dhcp
+
+jobs:
+  sync:
+    name: sync-upstream
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    outputs:
+      has_update: ${{ steps.check.outputs.has_update }}
+      upstream_sha: ${{ steps.check.outputs.upstream_sha }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.GH_TOKEN }}
+
+      - name: Check upstream for new commits
+        id: check
+        run: |
+          echo "=== fetch upstream Kwonelee/iStoreOS-Actions ==="
+          git remote add upstream https://github.com/Kwonelee/iStoreOS-Actions.git 2>/dev/null || \
+            git remote set-url upstream https://github.com/Kwonelee/iStoreOS-Actions.git
+          git fetch upstream main 2>&1 | tail -3
+
+          UP_SHA=$(git rev-parse FETCH_HEAD)
+          LOCAL_SHA=$(git rev-parse HEAD)
+          echo "upstream main: $UP_SHA"
+          echo "local main:    $LOCAL_SHA"
+
+          PENDING=$(git rev-list --count "HEAD..$UP_SHA" 2>/dev/null || echo "0")
+          echo "pending commits: $PENDING"
+          echo "upstream_sha=$UP_SHA" >> "$GITHUB_OUTPUT"
+
+          if [ "$PENDING" -gt 0 ]; then
+            echo "--- new upstream commits ---"
+            git log --oneline "HEAD..$UP_SHA" | head -20
+            echo "has_update=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "already up to date"
+            echo "has_update=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Merge upstream into main
+        if: steps.check.outputs.has_update == 'true' && inputs.skip_sync != true
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          UP_SHA="${{ steps.check.outputs.upstream_sha }}"
+          echo "merging $UP_SHA into main ..."
+          git merge --no-edit "$UP_SHA" || {
+            echo "MERGE_CONFLICT - conflicted files:"
+            git diff --name-only --diff-filter=U
+            exit 1
+          }
+          echo "--- merge result ---"
+          git log --oneline -5
+          git push origin HEAD:main || echo "PUSH_FAILED"
+
+  build:
+    name: build-oect
+    needs: sync
+    if: |
+      always() && (
+        inputs.force_build == true ||
+        (needs.sync.result == 'success' && needs.sync.outputs.has_update == 'true')
+      )
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Download prebuilt rootfs
+        run: |
+          echo "downloading rootfs"
+          mkdir -p bin/targets/armsr/armv8
+          curl -fL -o bin/targets/armsr/armv8/openwrt-armvirt-64-default-rootfs.tar.gz \
+            https://github.com/Kwonelee/Rootfs-Actions/releases/download/generic-rootfs/istoreos-armsr-armv8-generic-rootfs.tar.gz
+          ls -lh bin/targets/armsr/armv8/
+
+      - name: Locate rootfs file
+        id: find_rootfs
+        run: |
+          ROOTFS_FILE=$(find bin/targets/armsr/armv8/ -type f -name "*rootfs.tar.gz" | head -n1)
+          echo "found: $ROOTFS_FILE"
+          if [ ! -f "$ROOTFS_FILE" ]; then
+            echo "rootfs.tar.gz not found"
+            exit 1
+          fi
+          echo "file=$ROOTFS_FILE" >> "$GITHUB_OUTPUT"
+
+      - name: Package OECT image
+        uses: Kwonelee/amlogic-s9xxx-openwrt@main
+        with:
+          openwrt_path: ${{ steps.find_rootfs.outputs.file }}
+          openwrt_board: ${{ env.BOARD }}
+          openwrt_kernel: ${{ env.KERNEL }}
+          auto_kernel: ${{ env.AUTO_KERNEL }}
+          kernel_repo: ophub/kernel
+          kernel_usage: ${{ env.KERNEL_USAGE }}
+          builder_name: kwonelee
+
+      - name: Rename img.gz
+        run: |
+          for FILE in ${{ env.PACKAGED_OUTPUTPATH }}/*.img.gz; do
+            [ -f "$FILE" ] || continue
+            FILENAME=$(basename "$FILE")
+            NEW_FILENAME=$(echo "$FILENAME" | sed "s/openwrt/istoreos_${VERSION}/g")
+            if [ "$FILENAME" != "$NEW_FILENAME" ]; then
+              mv "$FILE" "${{ env.PACKAGED_OUTPUTPATH }}/$NEW_FILENAME"
+              echo "renamed: $FILENAME -> $NEW_FILENAME"
+            fi
+          done
+          echo "--- artifacts ---"
+          ls -lh ${{ env.PACKAGED_OUTPUTPATH }}/*.img.gz
+
+      - name: Upload to Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: ${{ env.RELEASE_TAG }}
+          body: |
+            Version: iStoreOS-${{ env.VERSION }}-SNAPSHOT (built from source, moderately trimmed plugin set)
+
+            Source: https://github.com/istoreos/istoreos
+
+            Kernel: Please Login to iStoreOS -> System -> Amlogic Service -> Replace the Kernel
+
+            Included: base system components, drivers, network tools, container support, LuCI and plugins
+
+            Username: root
+
+            Password: none
+
+            IP: single NIC - DHCP from upstream router; multi NIC - 192.168.100.1
+
+            ---
+
+            Board: ${{ env.BOARD }}  Kernel request: ${{ env.KERNEL }} (${{ env.KERNEL_USAGE }})
+
+            Triggered by the daily auto-sync task.
+          files: |
+            ${{ env.PACKAGED_OUTPUTPATH }}/*.img.gz
+          fail_on_unmatched_files: false
+          make_latest: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GH_TOKEN }}
+
+      - name: Summary
+        run: |
+          echo "=========================================="
+          echo " OECT build finished"
+          echo "=========================================="
+          echo "Release: ${{ env.RELEASE_TAG }}"
+          echo "Artifacts:"
+          ls -lh ${{ env.PACKAGED_OUTPUTPATH }}/*.img.gz 2>/dev/null || echo "none"
+          echo ""
+          echo "Download:"
+          echo "  https://github.com/${{ github.repository }}/releases/tag/${{ env.RELEASE_TAG }}"

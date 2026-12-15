@@ -106,7 +106,7 @@ jobs:
       - name: Resolve iStoreOS version
         id: ver
         run: |
-          STX=".github/workflows/StX_Build-iStoreOS-using-src.yml"
+          STX=".github/workflows/St2_Build-iStoreOS-using-ib.yml"
 
           V=""
           if [ -f "$STX" ]; then
@@ -114,8 +114,8 @@ jobs:
           fi
 
           if [ -z "$V" ]; then
-            echo "WARNING: could not parse VERSION from $STX, trying St2"
-            V=$(grep -E '^[[:space:]]+VERSION:' .github/workflows/St2_Build-iStoreOS-using-ib.yml 2>/dev/null \
+            echo "WARNING: could not parse VERSION from $STX, trying StX"
+            V=$(grep -E '^[[:space:]]+VERSION:' .github/workflows/StX_Build-iStoreOS-using-src.yml 2>/dev/null \
                 | head -1 | sed 's/.*VERSION:[[:space:]]*//' | tr -d '[:space:]"')
           fi
 
@@ -124,13 +124,14 @@ jobs:
             exit 1
           fi
 
-          TAG="iStoreOS-${V}-SNAPSHOT-dhcp"
+          TAG="iStoreOS-${V}-OECT"
           echo "detected version: $V"
           echo "release tag:      $TAG"
 
           EXISTING=""
           if command -v gh >/dev/null 2>&1; then
-            EXISTING=$(gh api "repos/${{ github.repository }}/releases/tags/$TAG" --jq '.tag_name' 2>/dev/null || echo "")
+            EXISTING=$(gh api "repos/${{ github.repository }}/releases/tags/$TAG" --jq '.tag_name' 2>/dev/null) || EXISTING=""
+            [ "$EXISTING" = "$TAG" ] || EXISTING=""
           fi
 
           {

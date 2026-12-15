@@ -97,6 +97,10 @@ jobs:
         
         # 临时处理Amlogic通过宝盒插件写入emmc后，根分区变为只读状态的问题
         cp files/etc/rc.local imagebuilder/files/etc/
+        mkdir -p imagebuilder/files/etc/openclash/core
+        cp files/etc/openclash/core/clash_meta.gz imagebuilder/files/etc/openclash/core/
+        gzip -d imagebuilder/files/etc/openclash/core/clash_meta.gz
+        chmod 0755 imagebuilder/files/etc/openclash/core/clash_meta
         
         cd imagebuilder
         echo "启用rootfs.tar.gz配置并停用非必要配置"
